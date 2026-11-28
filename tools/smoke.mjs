@@ -1785,6 +1785,146 @@ check('保安不会刷进桌子里卡住（挂着一个找不到的保安会卡�
   return '取点 ' + r.spots + ' 次全部避开碰撞体 · 真刷 ' + r.spawned +
          ' 个无一卡住 · 陷入一帧拉出 · 堵死时挪到 [' + r.reloc.where.join(', ') + ']';
 });
+check('保安寻路：隔墙时绕门洞走，不穿墙', () => {
+  const raw = vm.runInContext(`JSON.stringify((() => {
+    /* 走廊 (10.5,12) → 教室 (0,5)：两点连直线要横穿 x≈8.5 的实心墙，
+       只有从 z≈0 的门洞过去。 */
+    navGridBuild();
+    const sx = 10.5, sz = 12, tx = 0, tz = 5;
+    const path = navFindPath(sx, sz, tx, tz);
+    if (!path) return { err: '找不到路径' };
+    let segOk = true, len = 0, prev = { x: sx, z: sz };
+    for (const p of path){
+      if (!navClearLine(prev.x, prev.z, p.x, p.z)) segOk = false;
+      len += Math.hypot(p.x - prev.x, p.z - prev.z);
+      prev = p;
+    }
+    const viaDoor = path.some(p => Math.abs(p.z) < 1.6 && p.x > 7.2 && p.x < 9.8);
+    const last = path[path.length - 1];
+    return {
+      n: path.length, segOk: segOk, viaDoor: viaDoor,
+      straight: navClearLine(sx, sz, tx, tz),
+      len: len, direct: Math.hypot(tx - sx, tz - sz),
+      end: [ +last.x.toFixed(2), +last.z.toFixed(2) ]
+    };
+  })())`, sandbox);
+  const r = JSON.parse(raw);
+  if (r.err) throw new Error(r.err);
+  if (r.straight) throw new Error('前置条件不成立：这条直线本来就通，测不出绕路');
+  if (!r.segOk) throw new Error('路径里有穿墙的一段（视线检查不过）');
+  if (!r.viaDoor) throw new Error('路径没经过门洞，八成是穿墙过去的');
+  if (r.end[0] !== 0 || r.end[1] !== 5)
+    throw new Error('末点不是真实目标点：' + r.end.join(', '));
+  if (!(r.len > r.direct * 1.3))
+    throw new Error('路径长 ' + r.len.toFixed(1) + 'm，几乎等于直线距离 ' +
+                    r.direct.toFixed(1) + 'm —— 没真的绕');
+  return r.n + ' 个路点 · 经过门洞 · 路径 ' + r.len.toFixed(1) + 'm（直线 ' +
+         r.direct.toFixed(1) + 'm）';
+});
+check('保安寻路：从电梯间能一路走进教室（各道门洞是通的）', () => {
+  const raw = vm.runInContext(`JSON.stringify((() => {
+    const path = navFindPath(10.5, -31.5, 0, 5);
+    if (!path) return { err: '电梯间到教室找不到路径' };
+    /* 简化后的路径会跳过中间点，所以按 0.2m 采样再判断"有没有真的穿过门洞" */
+    let throughStairs = false, throughRoomDoor = false, segOk = true;
+    let prev = { x: 10.5, z: -31.5 };
+    for (const p of path){
+      if (!navClearLine(prev.x, prev.z, p.x, p.z)) segOk = false;
+      const d = Math.hypot(p.x - prev.x, p.z - prev.z);
+      const n = Math.max(1, Math.ceil(d / 0.2));
+      for (let i = 0; i <= n; i++){
+        const x = prev.x + (p.x - prev.x) * i / n;
+        const z = prev.z + (p.z - prev.z) * i / n;
+        if (Math.abs(z + 20) < 0.6 && Math.abs(x - 10.5) < 0.8) throughStairs = true;
+        if (Math.abs(z) < 1.6 && x > 7.2 && x < 9.8) throughRoomDoor = true;
+      }
+      prev = p;
+    }
+    return { n: path.length, throughStairs: throughStairs,
+             throughRoomDoor: throughRoomDoor, segOk: segOk };
+  })())`, sandbox);
+  const r = JSON.parse(raw);
+  if (r.err) throw new Error(r.err);
+  if (!r.segOk) throw new Error('电梯间路径有穿墙的一段');
+  if (!r.throughStairs) throw new Error('路径没经过楼梯间门洞（z≈-20）');
+  if (!r.throughRoomDoor) throw new Error('路径没经过 404 门洞');
+  return r.n + ' 个路点 · 穿楼梯间门洞 + 404 门洞 · 全程无穿墙';
+});
+check('保安寻路：目标在网格外时返回 null（回落到直线追击）', () => {
+  const r = vm.runInContext(`(() => {
+    const a = navFindPath(10.5, 5, 0, 500);     /* 校园坐标系（+Z 500） */
+    const b = navCellIndex(0, 500);
+    return { a: a === null, b: b };
+  })()`, sandbox);
+  if (r.b !== -1) throw new Error('网格外的点居然算出了格子索引：' + r.b);
+  if (!r.a) throw new Error('网格外目标没返回 null —— 会拿到一条乱指的路径');
+  return '网格外 → 格索引 -1 → 路径 null';
+});
+check('保安寻路：开关关掉时同一场景走直线（贴墙打转）', () => {
+  const raw = vm.runInContext(`JSON.stringify((() => {
+    const saved = {
+      area: state.area, view: state.view, ended: state.ended, frozen: state.frozen,
+      px: state.pos.x, pz: state.pos.z, nav: guardPathfind
+    };
+    const savedG = securityGuards.slice();
+    const out = {};
+    let g = null;
+    const run = () => {
+      state.area = 'room'; state.bounds = AREA_BOUNDS.room;
+      state.view = 'world'; state.ended = false; state.frozen = false;
+      state.pos.x = 0; state.pos.z = 5;                 /* 玩家在教室里 */
+      securityGuards.length = 0;
+      g = buildSecurityGuard(10.5, 3);                  /* 保安在走廊，隔着东墙 */
+      g.userData = { speed: 1.2, alive: true, blink: 0 };
+      securityGuards.push(g);
+      for (let i = 0; i < 240; i++) updateGuards(1 / 60, i / 60);
+      return { x: +g.group.position.x.toFixed(2), z: +g.group.position.z.toFixed(2) };
+    };
+    try {
+      guardPathfind = true;
+      out.on = run();
+      guardPathfind = false;
+      out.off = run();
+    } finally {
+      if (g){ securityGuards.length = 0; }
+      securityGuards.length = 0;
+      savedG.forEach(x => securityGuards.push(x));
+      guardPathfind = saved.nav;
+      state.area = saved.area; state.bounds = AREA_BOUNDS[saved.area] || AREA_BOUNDS.room;
+      state.view = saved.view; state.ended = saved.ended; state.frozen = saved.frozen;
+      state.pos.x = saved.px; state.pos.z = saved.pz;
+    }
+    return out;
+  })())`, sandbox);
+  const r = JSON.parse(raw);
+  /* 开：从门洞进了教室（x 掉到 8 以下）；关：被墙拦在 x≈8.5 外侧 */
+  if (!(r.on.x < 8.0))
+    throw new Error('开了寻路却没过门：x=' + r.on.x + ' z=' + r.on.z);
+  if (!(r.off.x > 8.2))
+    throw new Error('关了寻路反而穿过了墙：x=' + r.off.x + ' z=' + r.off.z);
+  return '开：走到 [' + r.on.x + ', ' + r.on.z + ']（已进教室）· 关：卡在 [' +
+         r.off.x + ', ' + r.off.z + ']（墙外）';
+});
+check('保安寻路开关：默认开、可切换、写盘', () => {
+  const raw = vm.runInContext(`JSON.stringify((() => {
+    const el = document.getElementById('guardNavToggleStart');
+    if (!el || typeof el.onclick !== 'function') return { bound: false };
+    const before = guardPathfind;
+    el.onclick();
+    const after = guardPathfind;
+    const saved = JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}').guardNav;
+    el.onclick();                       /* 再点一次还原 */
+    const back = guardPathfind;
+    return { bound: true, before: before, after: after, saved: saved, back: back };
+  })())`, sandbox);
+  const r = JSON.parse(raw);
+  if (!r.bound) throw new Error('开始界面的「保安寻路」开关没有绑定 onclick');
+  if (r.before !== true) throw new Error('默认不是开：' + r.before);
+  if (r.after !== false) throw new Error('点一下没关掉：' + r.after);
+  if (r.saved !== false) throw new Error('设置没写盘（存的是 ' + r.saved + '）');
+  if (r.back !== true) throw new Error('再点一下没还原：' + r.back);
+  return '默认开 → 点一下关（已写盘）→ 再点还原';
+});
 check('被打倒的同学：他的电脑能看了（不再说"他还在座位上"）', () => {
   const raw = vm.runInContext(`JSON.stringify((() => {
     dismissDialogs();

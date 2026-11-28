@@ -385,6 +385,10 @@ let combatLightFx = true;
    这两个都是玩法选项，不是难度选项 —— 存进视角设置的同一份存档，读档后仍然生效。 */
 let guardSpawnMode = 'random';
 let guardSpeedScale = 0.9;
+/* 保安寻路：开 = 走网格 A*（会绕开墙和课桌、从门洞过）；
+   关 = 退回原来的直线追击（隔墙时会贴着墙打转，但更"傻"、更好预判）。
+   默认开 —— 楼上楼下多考场之后，直线追击在走廊里会明显卡墙角。 */
+let guardPathfind = true;
 let yawTarget = 0, pitchTarget = 0;
 
 function sliderToSens(v){ return SENS_MIN + ((v - 1) / 19) * (SENS_MAX - SENS_MIN); }
@@ -405,6 +409,7 @@ function loadViewSettings(){
       guardSpawnMode = o.guardSpawn;
     else if (o.guardDoor === true) guardSpawnMode = 'door';   /* 迁移旧布尔 */
     if (typeof o.guardSpeed === 'number') guardSpeedScale = clamp(o.guardSpeed, 0.3, 1.6);
+    if (typeof o.guardNav === 'boolean') guardPathfind = o.guardNav;
     if (typeof o.vol === 'number')    audio.volume = clamp(o.vol, 0, 1);
     if (typeof o.muted === 'boolean') audio.muted = o.muted;
   } catch(e){}
@@ -415,7 +420,8 @@ function saveViewSettings(){
       sens: mouseSens, smooth: smoothAmount, time: timeScale,
       vol: audio.volume, muted: audio.muted, shake: shakeEnabled,
       combatFx: combatLightFx,
-      guardSpawn: guardSpawnMode, guardSpeed: guardSpeedScale
+      guardSpawn: guardSpawnMode, guardSpeed: guardSpeedScale,
+      guardNav: guardPathfind
     }));
   } catch(e){}
 }
@@ -454,5 +460,8 @@ function syncViewUI(){
   });
   ['guardSpeedValue', 'guardSpeedValueStart'].forEach(id => {
     const e = $(id); if (e) e.textContent = gs + '%';
+  });
+  ['guardNavToggle', 'guardNavToggleStart'].forEach(id => {
+    const e = $(id); if (e) e.classList.toggle('on', guardPathfind);
   });
 }

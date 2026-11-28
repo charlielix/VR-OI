@@ -324,6 +324,18 @@ function bindEvents(){
       toast(combatLightFx ? '战斗光影：开。' : '战斗光影：关（画面保持平时亮度）。', 1600);
     };
   }
+  for (const id of ['guardNavToggle', 'guardNavToggleStart']){
+    const el = $(id);
+    if (!el) continue;
+    el.classList.toggle('on', guardPathfind);
+    el.onclick = () => {
+      guardPathfind = !guardPathfind;
+      el.classList.toggle('on', guardPathfind);
+      saveViewSettings();
+      toast(guardPathfind ? '保安寻路：开（会绕墙、从门洞过）。'
+                          : '保安寻路：关（直线追击，隔墙会贴墙打转）。', 1800);
+    };
+  }
   for (const id of ['guardSpawnSel', 'guardSpawnSelStart']){
     const el = $(id);
     if (!el) continue;

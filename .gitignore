@@ -17,3 +17,6 @@ tools/out/
 
 # 旧版本参考目录（迁移已完成，属于另一份独立工程，不随当前项目入库）
 vr-oi-room 2/
+
+# 外部说明的 macOS 替身（指向 WaterOJ 的部署文档，不是项目源码）
+ForWater/

@@ -229,6 +229,285 @@ function updateGuardLights(near, t){
   }
 }
 
+/* ============================ 寻路（网格 A*） ============================
+   直线追击在开阔地里没问题，但一旦隔着墙（教室 ↔ 走廊），逐轴滑动就只会
+   贴着墙角原地蹭：玩家在走廊、保安在教室，中间那道墙谁都过不去。
+
+   这里铺一张 0.5m 的静态网格跑 A*：
+     · 网格只用**静态**碰撞体（房间 + 1F 走廊），关着的门算"可通行"——
+       保安本来就会自己开门，把门当障碍会让它在门前干等着；
+     · 每名保安各自缓存一条路径，0.7 秒或玩家跑出 2m 才重算；
+     · 路径用视线简化（能直达就跳过中间点），避免沿格子走锯齿；
+     · 算不出路径（玩家在别的楼层/网格外）就回落到直线追击 ——
+       宁可笨一点，也不能站着不动。
+
+   为什么膨胀半径取 0.3（等于身体半径）而不是更小：网格必须和真实碰撞一致，
+   否则 A* 会认为"能从门口挤过去"，而移动时的 guardCollides 却过不去 ——
+   保安就永远卡在门槛上。门洞净宽只有 1.05m，留给身体的通道正好 0.44m，
+   所以网格原点也刻意对齐到门洞中心（x=10.5 / z=0 都正好落在格心上）。 */
+const NAV_CELL = 0.5;
+const NAV_X0 = -9.75, NAV_Z0 = -35.75;
+const NAV_W = Math.round((14.5 - NAV_X0) / NAV_CELL);
+const NAV_H = Math.round((28.5 - NAV_Z0) / NAV_CELL);
+const NAV_R = 0.3;
+const NAV_LOS_R = 0.3;
+const NAV_MAX_EXPAND = 7000;
+
+/* 8 邻域：dx, dz, 代价 */
+const NAV_DIRS = [
+  [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
+  [1, 1, Math.SQRT2], [1, -1, Math.SQRT2],
+  [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]
+];
+
+let navGrid = null;
+let navStatic = null;
+
+/* 寻路用的静态障碍：房间 + 1F 走廊（不含门） */
+function navStaticList(){
+  if (!navStatic){
+    navStatic = [];
+    for (const o of roomObstacles) navStatic.push(o);
+    for (const o of hallObstacles1f) navStatic.push(o);
+  }
+  return navStatic;
+}
+
+function navBlockedAt(x, z, r){
+  const list = navStaticList();
+  for (let i = 0; i < list.length; i++){
+    const o = list[i];
+    if (Math.abs(x - o.x) < o.hw + r && Math.abs(z - o.z) < o.hd + r) return true;
+  }
+  return false;
+}
+
+/* 逐障碍"盖章"式建格（按包围盒刷格子），比逐格扫全部障碍快一个量级 */
+function navGridBuild(){
+  const g = new Uint8Array(NAV_W * NAV_H);
+  const list = navStaticList();
+  for (let k = 0; k < list.length; k++){
+    const o = list[k];
+    const x0 = o.x - o.hw - NAV_R, x1 = o.x + o.hw + NAV_R;
+    const z0 = o.z - o.hd - NAV_R, z1 = o.z + o.hd + NAV_R;
+    const cx0 = Math.max(0, Math.floor((x0 - NAV_X0) / NAV_CELL));
+    const cx1 = Math.min(NAV_W - 1, Math.floor((x1 - NAV_X0) / NAV_CELL));
+    const cz0 = Math.max(0, Math.floor((z0 - NAV_Z0) / NAV_CELL));
+    const cz1 = Math.min(NAV_H - 1, Math.floor((z1 - NAV_Z0) / NAV_CELL));
+    for (let cz = cz0; cz <= cz1; cz++){
+      const zc = NAV_Z0 + (cz + 0.5) * NAV_CELL;
+      if (zc < z0 || zc > z1) continue;
+      const row = cz * NAV_W;
+      for (let cx = cx0; cx <= cx1; cx++){
+        const xc = NAV_X0 + (cx + 0.5) * NAV_CELL;
+        if (xc < x0 || xc > x1) continue;
+        g[row + cx] = 1;
+      }
+    }
+  }
+  navGrid = g;
+  return g;
+}
+
+/* A* 的工作数组：只在加载期分配一次，之后靠"时间戳"复用，不清零 */
+const navG = new Float32Array(NAV_W * NAV_H);
+const navFrom = new Int32Array(NAV_W * NAV_H);
+const navOpen = new Int32Array(NAV_W * NAV_H);
+const navClosed = new Int32Array(NAV_W * NAV_H);
+let navStamp = 0;
+
+/* 二叉堆：索引与 f 值分开存。不要只存索引再回读 navF ——
+   同一个节点可能带着新 f 被重复入堆，堆里旧值的排序就坏了。 */
+const navHeapIdx = [], navHeapF = [];
+function navHeapClear(){ navHeapIdx.length = 0; navHeapF.length = 0; }
+function navHeapPush(i, f){
+  const h = navHeapIdx, hf = navHeapF;
+  h.push(i); hf.push(f);
+  let k = h.length - 1;
+  while (k > 0){
+    const p = (k - 1) >> 1;
+    if (hf[p] <= hf[k]) break;
+    let t = h[p]; h[p] = h[k]; h[k] = t;
+    t = hf[p]; hf[p] = hf[k]; hf[k] = t;
+    k = p;
+  }
+}
+function navHeapPop(){
+  const h = navHeapIdx, hf = navHeapF;
+  const out = h[0];
+  const lastI = h.pop(), lastF = hf.pop();
+  if (h.length){
+    h[0] = lastI; hf[0] = lastF;
+    let k = 0;
+    for (;;){
+      const l = k * 2 + 1, r = l + 1;
+      let m = k;
+      if (l < h.length && hf[l] < hf[m]) m = l;
+      if (r < h.length && hf[r] < hf[m]) m = r;
+      if (m === k) break;
+      let t = h[k]; h[k] = h[m]; h[m] = t;
+      t = hf[k]; hf[k] = hf[m]; hf[m] = t;
+      k = m;
+    }
+  }
+  return out;
+}
+
+function navCellIndex(x, z){
+  const cx = Math.floor((x - NAV_X0) / NAV_CELL);
+  const cz = Math.floor((z - NAV_Z0) / NAV_CELL);
+  if (cx < 0 || cz < 0 || cx >= NAV_W || cz >= NAV_H) return -1;
+  return cz * NAV_W + cx;
+}
+function navCellX(i){ return NAV_X0 + ((i % NAV_W) + 0.5) * NAV_CELL; }
+function navCellZ(i){ return NAV_Z0 + (((i / NAV_W) | 0) + 0.5) * NAV_CELL; }
+
+/* 目标/起点落在桌子或墙里（比如玩家挤在讲台边）时，就近找一个能走的格子 */
+function navNearestWalkable(i, maxRing){
+  const g = navGrid || navGridBuild();
+  if (i < 0) return -1;
+  if (!g[i]) return i;
+  const cx0 = i % NAV_W, cz0 = (i / NAV_W) | 0;
+  const ring = maxRing || 6;
+  for (let r = 1; r <= ring; r++){
+    for (let dz = -r; dz <= r; dz++){
+      for (let dx = -r; dx <= r; dx++){
+        if (Math.abs(dx) !== r && Math.abs(dz) !== r) continue;
+        const cx = cx0 + dx, cz = cz0 + dz;
+        if (cx < 0 || cz < 0 || cx >= NAV_W || cz >= NAV_H) continue;
+        const j = cz * NAV_W + cx;
+        if (!g[j]) return j;
+      }
+    }
+  }
+  return -1;
+}
+
+/* 八方向距离（octile）：与对角代价 SQRT2 匹配，可采纳 */
+function navH(i, tcx, tcz){
+  const dx = Math.abs((i % NAV_W) - tcx);
+  const dz = Math.abs(((i / NAV_W) | 0) - tcz);
+  return (dx + dz) + (Math.SQRT2 - 2) * Math.min(dx, dz);
+}
+
+/* 静态视线：两点之间能不能直着走（只算墙/桌子，不算门） */
+function navClearLine(x0, z0, x1, z1){
+  const dx = x1 - x0, dz = z1 - z0;
+  const d = Math.hypot(dx, dz);
+  if (d < 1e-4) return true;
+  const step = NAV_CELL * 0.5;
+  const n = Math.ceil(d / step);
+  for (let i = 1; i < n; i++){
+    const t = i / n;
+    if (navBlockedAt(x0 + dx * t, z0 + dz * t, NAV_LOS_R)) return false;
+  }
+  return true;
+}
+
+/* 视线简化：从锚点能直达到的最远点留下，其余跳过 */
+function navSimplify(pts){
+  if (pts.length <= 2) return pts;
+  const out = [pts[0]];
+  let anchor = 0;
+  for (let i = 2; i < pts.length; i++){
+    const a = pts[anchor], b = pts[i];
+    if (!navClearLine(a.x, a.z, b.x, b.z)){
+      out.push(pts[i - 1]);
+      anchor = i - 1;
+    }
+  }
+  out.push(pts[pts.length - 1]);
+  return out;
+}
+
+/* 返回 [{x,z}, ...]（不含起点，最后一个点是真实目标点）；找不到返回 null */
+function navFindPath(sx, sz, tx, tz){
+  const g = navGrid || navGridBuild();
+  const si = navNearestWalkable(navCellIndex(sx, sz), 4);
+  const ti = navNearestWalkable(navCellIndex(tx, tz), 8);
+  if (si < 0 || ti < 0) return null;
+  if (si === ti) return [{ x: tx, z: tz }];
+
+  navStamp++;
+  const stamp = navStamp, w = NAV_W;
+  const tcx = ti % w, tcz = (ti / w) | 0;
+
+  navHeapClear();
+  navG[si] = 0;
+  navFrom[si] = -1;
+  navOpen[si] = stamp;
+  navClosed[si] = 0;
+  navHeapPush(si, navH(si, tcx, tcz));
+
+  let found = false, expand = 0;
+  while (navHeapIdx.length){
+    const cur = navHeapPop();
+    if (navClosed[cur] === stamp) continue;      /* 堆里的过期副本 */
+    navClosed[cur] = stamp;
+    if (cur === ti){ found = true; break; }
+    if (++expand > NAV_MAX_EXPAND) break;
+
+    const cx = cur % w, cz = (cur / w) | 0;
+    for (let k = 0; k < 8; k++){
+      const dir = NAV_DIRS[k];
+      const nx = cx + dir[0], nz = cz + dir[1];
+      if (nx < 0 || nz < 0 || nx >= w || nz >= NAV_H) continue;
+      const ni = nz * w + nx;
+      if (g[ni] || navClosed[ni] === stamp) continue;
+      /* 斜着走不允许"擦角"穿墙 */
+      if (dir[0] && dir[1] && (g[cz * w + nx] || g[nz * w + cx])) continue;
+
+      const ng = navG[cur] + dir[2];
+      if (navOpen[ni] !== stamp || ng < navG[ni]){
+        navOpen[ni] = stamp;
+        navG[ni] = ng;
+        navFrom[ni] = cur;
+        navHeapPush(ni, ng + navH(ni, tcx, tcz));
+      }
+    }
+  }
+  if (!found) return null;
+
+  const pts = [];
+  let i = ti;
+  for (let guard = 0; i !== -1 && guard < NAV_W * NAV_H; guard++){
+    pts.push({ x: navCellX(i), z: navCellZ(i) });
+    i = navFrom[i];
+  }
+  pts.reverse();
+  pts[pts.length - 1] = { x: tx, z: tz };        /* 末点用真实坐标，别停在格心 */
+  return navSimplify(pts);
+}
+
+/* 取这名保安这一帧该朝哪走。返回 null 表示"用直线追击"。 */
+function guardNextWaypoint(g, dt){
+  const ud = g.userData;
+  const pos = g.group.position;
+  /* 首次随机错开重算时刻：所有保安同时 0.7s 到期会在同一帧各跑一次 A*，
+     凑成一次可见的掉帧。错开之后摊平到不同帧。 */
+  if (ud.pathT === undefined) ud.pathT = Math.random() * 0.7;
+  ud.pathT += dt;
+
+  const pdx = state.pos.x - (ud.pathPx === undefined ? 1e9 : ud.pathPx);
+  const pdz = state.pos.z - (ud.pathPz === undefined ? 1e9 : ud.pathPz);
+  const stale = !ud.path || ud.pathT > 0.7 || (pdx * pdx + pdz * pdz) > 4.0;
+
+  if (stale){
+    const path = navFindPath(pos.x, pos.z, state.pos.x, state.pos.z);
+    ud.path = path || [];
+    ud.pathT = 0;
+    ud.pathPx = state.pos.x;
+    ud.pathPz = state.pos.z;
+  }
+
+  const p = ud.path;
+  while (p.length && Math.hypot(p[0].x - pos.x, p[0].z - pos.z) < NAV_CELL * 0.6) p.shift();
+  if (!p.length) return null;
+  /* 最后一个点直接换成玩家实时坐标：算完路径之后玩家还在跑 */
+  if (p.length === 1) return { x: state.pos.x, z: state.pos.z };
+  return p[0];
+}
+
 /* ---------------------------- AI 主循环 ---------------------------- */
 function updateGuards(realDt, t){
   if (state.ended || state.frozen || state.view !== 'world') return;
@@ -267,15 +546,25 @@ function updateGuards(realDt, t){
     }
 
     if (!stunned && d > 0.01){
-      const sp = g.userData.speed * realDt;
-      const nx = pos.x + (dx / d) * sp;
-      const nz = pos.z + (dz / d) * sp;
-      /* guardCollides = 房间 + 走廊 + 关着的门 的并集：保安不穿墙、不穿门 */
-      if (!guardCollides(nx, pos.z, 0.3)) pos.x = nx;
-      if (!guardCollides(pos.x, nz, 0.3)) pos.z = nz;
-      /* 贴到关着的门就推开（保安会开门），10 秒后自动关 */
-      tryGuardOpenDoor(pos.x, pos.z);
-      g.group.rotation.y = Math.atan2(dx, dz);
+      /* 有寻路就朝下一个路点走，没有（关掉开关 / 算不出路径）就直线追 */
+      let tx = state.pos.x, tz = state.pos.z;
+      if (guardPathfind){
+        const wp = guardNextWaypoint(g, realDt);
+        if (wp){ tx = wp.x; tz = wp.z; }
+      }
+      const mdx = tx - pos.x, mdz = tz - pos.z;
+      const md = Math.hypot(mdx, mdz);
+      if (md > 1e-4){
+        const sp = g.userData.speed * realDt;
+        const nx = pos.x + (mdx / md) * sp;
+        const nz = pos.z + (mdz / md) * sp;
+        /* guardCollides = 房间 + 走廊 + 关着的门 的并集：保安不穿墙、不穿门 */
+        if (!guardCollides(nx, pos.z, 0.3)) pos.x = nx;
+        if (!guardCollides(pos.x, nz, 0.3)) pos.z = nz;
+        /* 贴到关着的门就推开（保安会开门），10 秒后自动关 */
+        tryGuardOpenDoor(pos.x, pos.z);
+        g.group.rotation.y = Math.atan2(mdx, mdz);
+      }
     }
 
     if (stunned){
